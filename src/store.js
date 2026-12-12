@@ -11,26 +11,88 @@ const STATE_PATH = process.env.STATE_FILE
   ? path.resolve(ROOT_DIR, process.env.STATE_FILE)
   : path.join(DATA_DIR, 'state.json');
 export const PROOFS_DIR = path.join(DATA_DIR, 'proofs');
-const MAX_PROOF_BYTES = 2.5 * 1024 * 1024; // 2.5 MB decoded image cap
+export const MAX_PROOF_BYTES = 50 * 1024 * 1024; // 50 MB cap for photos, GIFs, and video clips
 const CHALLENGES_PATH = path.join(ROOT_DIR, 'challenges.json');
 
-function detectImageFormat(buf) {
-  if (buf.length < 12) return null;
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    return { ext: 'png', mime: 'image/png' };
+export const PROOF_MIME_BY_EXT = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime'
+};
+
+export const PROOF_FILENAME_RE = /^[a-f0-9-]+\.(webp|jpg|png|gif|avif|mp4|webm|mov)$/;
+const PROOF_URL_RE = /^\/api\/proofs\/([a-f0-9-]+\.(?:webp|jpg|png|gif|avif|mp4|webm|mov))$/;
+
+export function detectMediaFormat(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+
+  // PNG / APNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png', kind: 'image' };
   }
+
   // JPEG: FF D8 FF
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return { ext: 'jpg', mime: 'image/jpeg' };
+    return { ext: 'jpg', mime: 'image/jpeg', kind: 'image' };
   }
-  // WebP: RIFF....WEBP
+
+  // GIF: GIF87a or GIF89a
+  if (
+    buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) {
+    return { ext: 'gif', mime: 'image/gif', kind: 'image' };
+  }
+
+  // WebP (static & animated): RIFF....WEBP
   if (
     buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
     buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
   ) {
-    return { ext: 'webp', mime: 'image/webp' };
+    return { ext: 'webp', mime: 'image/webp', kind: 'image' };
   }
+
+  // WebM (EBML header 1A 45 DF A3 with 'webm' DocType in header)
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    const headerSlice = buf.subarray(0, Math.min(buf.length, 64)).toString('ascii').toLowerCase();
+    if (headerSlice.includes('webm')) {
+      return { ext: 'webm', mime: 'video/webm', kind: 'video' };
+    }
+    return null;
+  }
+
+  // ISO BMFF (AVIF, MP4, MOV): box type 'ftyp' at bytes 4..7
+  if (buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
+    const boxSize = Math.min(buf.readUInt32BE(0) || 32, buf.length, 128);
+    const majorBrand = buf.subarray(8, 12).toString('ascii');
+    const brands = new Set([majorBrand]);
+    for (let off = 16; off + 4 <= boxSize; off += 4) {
+      brands.add(buf.subarray(off, off + 4).toString('ascii'));
+    }
+
+    if (brands.has('avif') || brands.has('avis')) {
+      return { ext: 'avif', mime: 'image/avif', kind: 'image' };
+    }
+    if (majorBrand === 'qt  ') {
+      return { ext: 'mov', mime: 'video/quicktime', kind: 'video' };
+    }
+    const mp4Brands = ['isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6', 'mp41', 'mp42', 'avc1', 'M4V ', 'm4v ', 'f4v ', 'dash', 'msnv', 'mp71', '3gp4', '3gp5'];
+    if (mp4Brands.some((b) => brands.has(b))) {
+      return { ext: 'mp4', mime: 'video/mp4', kind: 'video' };
+    }
+    if (brands.has('qt  ')) {
+      return { ext: 'mov', mime: 'video/quicktime', kind: 'video' };
+    }
+  }
+
   return null;
 }
 
@@ -52,6 +114,7 @@ export class BingoStore {
     this.challenges = this.loadChallenges();
     this.state = this.loadState();
     this.sseClients = new Set();
+    this.pendingProofUploads = new Map();
   }
 
   loadChallenges() {
@@ -408,33 +471,79 @@ export class BingoStore {
     return { user, team };
   }
 
-  saveProofImage(proofDataUrl) {
-    if (!proofDataUrl) return null;
-    const str = String(proofDataUrl);
-    const match = str.match(/^data:image\/(webp|jpeg|jpg|png);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match) {
-      throw new Error('Invalid image format (please upload PNG, JPEG, or WebP)');
+  pruneStalePendingUploads() {
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const [url, meta] of this.pendingProofUploads.entries()) {
+      if (meta.createdAt < cutoff) {
+        this.pendingProofUploads.delete(url);
+        this.deleteProofFile(url);
+      }
     }
-    const buf = Buffer.from(match[2], 'base64');
-    if (buf.length === 0 || buf.length > MAX_PROOF_BYTES) {
-      throw new Error('Screenshot is too large (max 2.5 MB)');
+  }
+
+  saveProofBuffer(buf, userId = null) {
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      throw new Error('Empty file upload');
     }
-    const detected = detectImageFormat(buf);
+    if (buf.length > MAX_PROOF_BYTES) {
+      throw new Error(`File is too large (max ${Math.round(MAX_PROOF_BYTES / (1024 * 1024))} MB)`);
+    }
+    const detected = detectMediaFormat(buf);
     if (!detected) {
-      throw new Error('Unsupported or corrupted image file');
+      throw new Error('Unsupported media format (please upload PNG, JPEG, WebP, GIF, AVIF, MP4, WebM, or MOV)');
     }
+    this.pruneStalePendingUploads();
     if (!fs.existsSync(PROOFS_DIR)) {
       fs.mkdirSync(PROOFS_DIR, { recursive: true });
     }
     const filename = `${crypto.randomUUID()}.${detected.ext}`;
     fs.writeFileSync(path.join(PROOFS_DIR, filename), buf);
-    return `/api/proofs/${filename}`;
+    const proofUrl = `/api/proofs/${filename}`;
+    if (userId) {
+      this.pendingProofUploads.set(proofUrl, { userId, createdAt: Date.now() });
+    }
+    return { proofUrl, mime: detected.mime, kind: detected.kind, bytes: buf.length };
+  }
+
+  saveProofImage(proofDataUrl) {
+    if (!proofDataUrl) return null;
+    const str = String(proofDataUrl);
+    const match = str.match(/^data:(?:image\/(?:webp|jpeg|jpg|png|gif|avif)|video\/(?:mp4|webm|quicktime));base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      throw new Error('Invalid media format (please upload PNG, JPEG, WebP, GIF, AVIF, MP4, WebM, or MOV)');
+    }
+    const buf = Buffer.from(match[1], 'base64');
+    return this.saveProofBuffer(buf).proofUrl;
+  }
+
+  resolveProofInput(userId, proofInput) {
+    if (!proofInput) return null;
+    const str = String(proofInput);
+    if (str.startsWith('data:')) {
+      return this.saveProofImage(str);
+    }
+    const match = str.match(PROOF_URL_RE);
+    if (!match) {
+      throw new Error('Invalid proof media reference');
+    }
+    const pending = this.pendingProofUploads.get(str);
+    if (!pending || pending.userId !== userId) {
+      throw new Error('Uploaded proof expired or invalid — please re-upload');
+    }
+    const fullPath = path.join(PROOFS_DIR, match[1]);
+    if (!fs.existsSync(fullPath)) {
+      this.pendingProofUploads.delete(str);
+      throw new Error('Uploaded proof file not found — please re-upload');
+    }
+    this.pendingProofUploads.delete(str);
+    return str;
   }
 
   deleteProofFile(proofUrl) {
     if (!proofUrl || typeof proofUrl !== 'string') return;
-    const match = proofUrl.match(/^\/api\/proofs\/([a-f0-9-]+\.(?:webp|jpg|png))$/);
+    const match = proofUrl.match(PROOF_URL_RE);
     if (!match) return;
+    this.pendingProofUploads.delete(proofUrl);
     const fullPath = path.join(PROOFS_DIR, match[1]);
     try {
       if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
@@ -488,7 +597,7 @@ export class BingoStore {
         return { cell, newBingo: false };
       }
 
-      const proofUrl = this.saveProofImage(proofDataUrl);
+      const proofUrl = this.resolveProofInput(user.id, proofDataUrl);
       cell.checked = true;
       cell.checkedByTeamId = team.id;
       cell.checkedByUserId = user.id;
@@ -553,7 +662,7 @@ export class BingoStore {
       return { cell, newBingo: false, bingos: remaining };
     }
 
-    const proofUrl = this.saveProofImage(proofDataUrl);
+    const proofUrl = this.resolveProofInput(user.id, proofDataUrl);
     cell.checked = true;
     cell.checkedByTeamId = team.id;
     cell.checkedByUserId = user.id;
@@ -615,7 +724,7 @@ export class BingoStore {
       throw new Error('Check off this square before attaching a screenshot');
     }
 
-    const nextUrl = proofDataUrl ? this.saveProofImage(proofDataUrl) : null;
+    const nextUrl = proofDataUrl ? this.resolveProofInput(user.id, proofDataUrl) : null;
     if (cell.proofUrl) {
       this.deleteProofFile(cell.proofUrl);
     }

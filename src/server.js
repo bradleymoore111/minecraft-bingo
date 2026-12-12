@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import cookieParser from 'cookie-parser';
-import { BingoStore, PROOFS_DIR, ROOT_DIR } from './store.js';
+import {
+  BingoStore,
+  MAX_PROOF_BYTES,
+  PROOF_FILENAME_RE,
+  PROOF_MIME_BY_EXT,
+  PROOFS_DIR,
+  ROOT_DIR
+} from './store.js';
 import { getAuthProviders, getSessionUserId, registerAuthRoutes } from './auth.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -14,7 +21,7 @@ const store = new BingoStore();
 // Trust Cloudflare Tunnel / reverse proxy headers (X-Forwarded-Proto, etc.)
 app.set('trust proxy', 1);
 
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '6mb' }));
 app.use(cookieParser());
 
 // Attach current user from signed session cookie
@@ -142,14 +149,29 @@ app.patch('/api/profile', requireAuth, (req, res) => {
   }
 });
 
-// Check / Uncheck Bingo tile (with optional selfie/screenshot proof)
+// Raw binary upload for proof photos, GIFs, animated WebPs, and videos (up to 50 MB)
+app.post(
+  '/api/proofs/upload',
+  requireAuth,
+  express.raw({ type: '*/*', limit: MAX_PROOF_BYTES }),
+  (req, res) => {
+    try {
+      const saved = store.saveProofBuffer(req.body, req.user.id);
+      res.json({ ok: true, ...saved });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  }
+);
+
+// Check / Uncheck Bingo tile (with optional photo, GIF, or video proof)
 app.post('/api/board/toggle', requireAuth, (req, res) => {
   try {
     const result = store.toggleCell(
       req.user.id,
       req.body?.cellIndex,
       req.body?.teamId || null,
-      req.body?.proofDataUrl || null
+      req.body?.proofUrl || req.body?.proofDataUrl || null
     );
     res.json({ ok: true, ...result, state: store.getPublicState() });
   } catch (err) {
@@ -157,14 +179,14 @@ app.post('/api/board/toggle', requireAuth, (req, res) => {
   }
 });
 
-// Add, replace, or remove screenshot proof on an already-checked square
+// Add, replace, or remove proof media on an already-checked square
 app.post('/api/board/proof', requireAuth, (req, res) => {
   try {
     const result = store.setCellProof(
       req.user.id,
       req.body?.cellIndex,
       req.body?.teamId || null,
-      req.body?.proofDataUrl || null
+      req.body?.proofUrl || req.body?.proofDataUrl || null
     );
     res.json({ ok: true, ...result, state: store.getPublicState() });
   } catch (err) {
@@ -172,18 +194,18 @@ app.post('/api/board/proof', requireAuth, (req, res) => {
   }
 });
 
-// Serve uploaded screenshot proofs safely (strict filename allowlist, nosniff)
+// Serve uploaded proof media safely (strict filename allowlist, nosniff, Range support via sendFile)
 app.get('/api/proofs/:filename', (req, res) => {
   const name = String(req.params.filename || '');
-  if (!/^[a-f0-9-]+\.(webp|jpg|png)$/.test(name)) {
+  if (!PROOF_FILENAME_RE.test(name)) {
     return res.status(404).end();
   }
   const fullPath = path.join(PROOFS_DIR, name);
   if (!fs.existsSync(fullPath)) {
     return res.status(404).end();
   }
-  const ext = path.extname(name).slice(1);
-  const mime = ext === 'webp' ? 'image/webp' : ext === 'jpg' ? 'image/jpeg' : 'image/png';
+  const ext = path.extname(name).slice(1).toLowerCase();
+  const mime = PROOF_MIME_BY_EXT[ext] || 'application/octet-stream';
   res.setHeader('Content-Type', mime);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -242,6 +264,20 @@ app.use(express.static(path.join(ROOT_DIR, 'public')));
 
 app.get('*', (_req, res) => {
   res.sendFile(path.join(ROOT_DIR, 'public', 'index.html'));
+});
+
+// Return clean JSON errors for oversized uploads / bad request bodies
+app.use((err, _req, res, next) => {
+  if (!err) return next();
+  if (err.type === 'entity.too.large' || err.status === 413) {
+    const maxMb = Math.round(MAX_PROOF_BYTES / (1024 * 1024));
+    return res.status(413).json({ error: `File is too large (max ${maxMb} MB)` });
+  }
+  if (err.status && err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: err.message || 'Invalid request' });
+  }
+  console.error(err);
+  return res.status(500).json({ error: 'Internal server error' });
 });
 
 app.listen(PORT, HOST, () => {

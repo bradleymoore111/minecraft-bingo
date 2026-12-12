@@ -154,7 +154,7 @@
       : null;
 
     if (isTeammate) {
-      const suffix = ev.proofUrl ? ' (click to view selfie 📷)' : '';
+      const suffix = ev.proofUrl ? (isVideoProofUrl(ev.proofUrl) ? ' (click to watch clip 🎬)' : ' (click to view proof 📷)') : '';
       toast(`✅ ${ev.checkedByName || 'Teammate'} completed "${ev.title}"!${suffix}`, 'team-alert', openProof);
       if (localStorage.getItem('mcbingo_alerts') !== 'false') playBloing(isHighTier);
       sendDesktopNotification(
@@ -166,7 +166,7 @@
       const who = ev.teamName && ev.teamName !== ev.checkedByName
         ? `${ev.checkedByName} (${ev.teamName})`
         : (ev.checkedByName || ev.teamName || 'Someone');
-      const suffix = ev.proofUrl ? ' · View selfie 📷' : '';
+      const suffix = ev.proofUrl ? (isVideoProofUrl(ev.proofUrl) ? ' · Watch clip 🎬' : ' · View proof 📷') : '';
       toast(`🔥 ${who} completed T${ev.tier}: "${ev.title}"!${suffix}`, 'tier-alert', openProof);
       if (localStorage.getItem('mcbingo_alerts') !== 'false') playBloing(true);
       sendDesktopNotification(
@@ -817,7 +817,7 @@
 
       const tierBadge = cell.isFreeSpace ? 'FREE' : `T${cell.tier}`;
       const proofBadgeHtml = cell.proofUrl
-        ? `<button type="button" class="cell-proof-btn" title="View proof screenshot" aria-label="View proof screenshot">📷</button>`
+        ? `<button type="button" class="cell-proof-btn" title="${isVideoProofUrl(cell.proofUrl) ? 'Watch proof video' : 'View proof'}" aria-label="${isVideoProofUrl(cell.proofUrl) ? 'Watch proof video' : 'View proof'}">${isVideoProofUrl(cell.proofUrl) ? '🎬' : '📷'}</button>`
         : '';
 
       tile.innerHTML = `
@@ -954,7 +954,7 @@
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'activity-proof-btn';
-          btn.textContent = '📷 View Selfie';
+          btn.textContent = isVideoProofUrl(a.proofUrl) ? '🎬 Watch Clip' : '📷 View Proof';
           btn.addEventListener('click', () => {
             openLightbox(a.proofUrl, a.text, formatTime(a.at));
           });
@@ -992,7 +992,9 @@
       : `T${cell.tier} · ${cell.tierName}`;
 
     const proofPreviewHtml = cell.proofUrl
-      ? `<img class="hovercard-proof-thumb" src="${escapeHtml(cell.proofUrl)}" alt="Proof screenshot" />`
+      ? (isVideoProofUrl(cell.proofUrl)
+          ? `<video class="hovercard-proof-thumb" src="${escapeHtml(cell.proofUrl)}" muted loop autoplay playsinline preload="metadata"></video>`
+          : `<img class="hovercard-proof-thumb" src="${escapeHtml(cell.proofUrl)}" alt="Proof media" />`)
       : (cell.proof
           ? `<div class="hovercard-proof-tip">📷 <strong>Selfie idea:</strong> ${escapeHtml(cell.proof)}</div>`
           : '');
@@ -1050,6 +1052,11 @@
     if (!force && state.hovercardPinned) return;
     const card = $('hovercard');
     if (!card) return;
+    card.querySelectorAll('video').forEach((v) => {
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    });
     state.hovercardPinned = false;
     state.hovercardCellIndex = null;
     card.classList.add('hidden');
@@ -1164,8 +1171,24 @@
     if (id === 'modal-profile') renderProfileModal();
     if (id === 'modal-host') renderHostModal();
   }
+  function resetVideoElement(videoEl) {
+    if (!videoEl) return;
+    videoEl.pause();
+    videoEl.removeAttribute('src');
+    videoEl.load();
+  }
+
   function closeModal(id) {
     $(id).classList.add('hidden');
+    if (id === 'modal-lightbox') {
+      resetVideoElement($('lightbox-video'));
+    } else if (id === 'modal-checkoff') {
+      resetVideoElement($('proof-preview-video'));
+      if (state.checkoffCtx?.pendingPreviewUrl) {
+        URL.revokeObjectURL(state.checkoffCtx.pendingPreviewUrl);
+        state.checkoffCtx.pendingPreviewUrl = null;
+      }
+    }
   }
 
   document.querySelectorAll('[data-close-modal]').forEach((el) => {
@@ -1369,70 +1392,208 @@
     return '%APPDATA%\\.minecraft\\screenshots';
   }
 
-  function compressImageFile(file) {
-    return new Promise((resolve, reject) => {
-      if (!file || !file.type.startsWith('image/')) {
-        return reject(new Error('Please select or paste an image file.'));
-      }
-      const reader = new FileReader();
-      reader.onerror = () => reject(new Error('Failed to read image file'));
-      reader.onload = () => {
-        const img = new Image();
-        img.onerror = () => reject(new Error('Could not decode image'));
-        img.onload = () => {
-          const maxDim = 1400;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            const scale = maxDim / Math.max(width, height);
-            width = Math.round(width * scale);
-            height = Math.round(height * scale);
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
+  const MAX_PROOF_UPLOAD_BYTES = 50 * 1024 * 1024;
+  const VIDEO_EXT_RE = /\.(mp4|webm|mov)(?:[?#].*)?$/i;
 
-          // Prefer WebP for tiny crisp screenshots; fall back to JPEG if unsupported
-          let dataUrl = canvas.toDataURL('image/webp', 0.84);
-          if (!dataUrl.startsWith('data:image/webp')) {
-            dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-          }
-          resolve(dataUrl);
-        };
-        img.src = reader.result;
+  function isVideoProofUrl(url) {
+    if (!url) return false;
+    const str = String(url);
+    return VIDEO_EXT_RE.test(str) || /^data:video\//i.test(str);
+  }
+
+  function isAnimatedWebpBytes(bytes) {
+    if (bytes.length < 21) return false;
+    // RIFF....WEBP
+    if (
+      bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46 ||
+      bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
+    ) {
+      return false;
+    }
+    // Extended WebP VP8X chunk: animation flag is bit 1 (0x02) at byte 20
+    if (bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x58) {
+      if ((bytes[20] & 0x02) !== 0) return true;
+    }
+    // Fallback scan for 'ANIM' chunk header
+    for (let i = 12; i + 4 <= Math.min(bytes.length, 256); i++) {
+      if (bytes[i] === 0x41 && bytes[i + 1] === 0x4e && bytes[i + 2] === 0x49 && bytes[i + 3] === 0x4d) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isAnimatedPngBytes(bytes) {
+    if (bytes.length < 32) return false;
+    if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) {
+      return false;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 8;
+    while (offset + 8 <= bytes.length) {
+      const length = view.getUint32(offset, false);
+      const type = String.fromCharCode(
+        bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]
+      );
+      if (type === 'acTL') return true;
+      if (type === 'IDAT') return false;
+      offset += 12 + length;
+      if (length > bytes.length) break;
+    }
+    return false;
+  }
+
+  function compressStaticImageToBlob(file) {
+    return new Promise((resolve, reject) => {
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        reject(new Error('Could not decode image'));
       };
-      reader.readAsDataURL(file);
+      img.onload = () => {
+        const maxDim = 1400;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const scale = maxDim / Math.max(width, height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        URL.revokeObjectURL(objUrl);
+
+        canvas.toBlob((webpBlob) => {
+          if (webpBlob && webpBlob.type === 'image/webp') {
+            return resolve(webpBlob);
+          }
+          canvas.toBlob((jpegBlob) => {
+            if (jpegBlob) return resolve(jpegBlob);
+            resolve(file);
+          }, 'image/jpeg', 0.85);
+        }, 'image/webp', 0.84);
+      };
+      img.src = objUrl;
     });
+  }
+
+  async function prepareProofFile(file) {
+    if (!file) throw new Error('Please select or paste an image, GIF, or video.');
+    const mime = (file.type || '').toLowerCase();
+    const name = (file.name || '').toLowerCase();
+
+    const isVideo =
+      mime === 'video/mp4' ||
+      mime === 'video/webm' ||
+      mime === 'video/quicktime' ||
+      VIDEO_EXT_RE.test(name);
+
+    const isGif = mime === 'image/gif' || name.endsWith('.gif');
+    const isAvif = mime === 'image/avif' || name.endsWith('.avif');
+    const isWebp = mime === 'image/webp' || name.endsWith('.webp');
+    const isPng = mime === 'image/png' || name.endsWith('.png');
+    const isImage = mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif)$/.test(name);
+
+    if (!isVideo && !isImage) {
+      throw new Error('Unsupported file — please upload a photo, GIF, WebP, AVIF, MP4, WebM, or MOV.');
+    }
+
+    if (file.size > MAX_PROOF_UPLOAD_BYTES) {
+      const mb = (file.size / (1024 * 1024)).toFixed(1);
+      throw new Error(`File is too large (${mb} MB — max 50 MB).`);
+    }
+
+    // Preserve videos, GIFs, AVIFs, and animated WebP/PNG untouched (never flatten through canvas!)
+    let passthrough = isVideo || isGif || isAvif;
+    if (!passthrough && (isWebp || isPng)) {
+      const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+      if ((isWebp && isAnimatedWebpBytes(head)) || (isPng && isAnimatedPngBytes(head))) {
+        passthrough = true;
+      }
+    }
+
+    const blob = passthrough ? file : await compressStaticImageToBlob(file);
+    if (blob.size > MAX_PROOF_UPLOAD_BYTES) {
+      throw new Error('File is too large (max 50 MB).');
+    }
+    return {
+      blob,
+      previewUrl: URL.createObjectURL(blob),
+      isVideo
+    };
+  }
+
+  async function uploadProofBlob(blob) {
+    const res = await fetch('/api/proofs/upload', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Upload failed (${res.status})`);
+    }
+    return data.proofUrl;
   }
 
   function renderCheckoffPreview() {
     const ctx = state.checkoffCtx;
     if (!ctx) return;
-    const src = ctx.pendingDataUrl !== undefined ? ctx.pendingDataUrl : ctx.existingProofUrl;
-    const hasImg = Boolean(src);
-    $('proof-dropzone-empty').classList.toggle('hidden', hasImg);
-    $('proof-preview-wrap').classList.toggle('hidden', !hasImg);
-    if (hasImg) {
-      $('proof-preview-img').src = src;
+    const hasPending = ctx.pendingPreviewUrl !== undefined;
+    const src = hasPending ? ctx.pendingPreviewUrl : ctx.existingProofUrl;
+    const isVideo = hasPending ? Boolean(ctx.pendingIsVideo) : isVideoProofUrl(src);
+    const hasMedia = Boolean(src);
+
+    $('proof-dropzone-empty').classList.toggle('hidden', hasMedia);
+    $('proof-preview-wrap').classList.toggle('hidden', !hasMedia);
+
+    const imgEl = $('proof-preview-img');
+    const vidEl = $('proof-preview-video');
+    if (!hasMedia) {
+      imgEl.classList.add('hidden');
+      imgEl.removeAttribute('src');
+      vidEl.classList.add('hidden');
+      resetVideoElement(vidEl);
+    } else if (isVideo) {
+      imgEl.classList.add('hidden');
+      imgEl.removeAttribute('src');
+      vidEl.classList.remove('hidden');
+      if (vidEl.getAttribute('src') !== src) {
+        vidEl.src = src;
+      }
+    } else {
+      vidEl.classList.add('hidden');
+      resetVideoElement(vidEl);
+      imgEl.classList.remove('hidden');
+      imgEl.src = src;
     }
 
     const submitBtn = $('btn-checkoff-submit');
+    const mediaEmoji = isVideo ? '🎬' : '📷';
     if (ctx.cell.checked) {
       submitBtn.textContent = ctx.proofChanged
-        ? (hasImg ? 'Save Selfie 📷' : 'Remove Selfie')
+        ? (hasMedia ? `Save Proof ${mediaEmoji}` : 'Remove Proof')
         : 'Done';
     } else {
-      submitBtn.textContent = hasImg ? 'Complete Square with Selfie 📷' : 'Complete Square ✓';
+      submitBtn.textContent = hasMedia ? `Complete Square with Proof ${mediaEmoji}` : 'Complete Square ✓';
     }
   }
 
   function openCheckoffModal(cell, targetTeamId) {
+    if (state.checkoffCtx?.pendingPreviewUrl) {
+      URL.revokeObjectURL(state.checkoffCtx.pendingPreviewUrl);
+    }
     state.checkoffCtx = {
       cell,
       targetTeamId,
       existingProofUrl: cell.proofUrl || null,
-      pendingDataUrl: undefined,
+      pendingBlob: undefined,
+      pendingPreviewUrl: undefined,
+      pendingIsVideo: false,
       proofChanged: false
     };
 
@@ -1470,8 +1631,13 @@
   async function handleIncomingProofFile(file) {
     if (!state.checkoffCtx) return;
     try {
-      const dataUrl = await compressImageFile(file);
-      state.checkoffCtx.pendingDataUrl = dataUrl;
+      const prepared = await prepareProofFile(file);
+      if (state.checkoffCtx.pendingPreviewUrl) {
+        URL.revokeObjectURL(state.checkoffCtx.pendingPreviewUrl);
+      }
+      state.checkoffCtx.pendingBlob = prepared.blob;
+      state.checkoffCtx.pendingPreviewUrl = prepared.previewUrl;
+      state.checkoffCtx.pendingIsVideo = prepared.isVideo;
       state.checkoffCtx.proofChanged = true;
       renderCheckoffPreview();
     } catch (err) {
@@ -1479,10 +1645,24 @@
     }
   }
 
-  function openLightbox(imgUrl, title, meta = '') {
-    if (!imgUrl) return;
-    $('lightbox-img').src = imgUrl;
-    $('lightbox-title').textContent = title || 'Proof Screenshot';
+  function openLightbox(mediaUrl, title, meta = '', forceIsVideo = null) {
+    if (!mediaUrl) return;
+    const isVideo = forceIsVideo !== null ? Boolean(forceIsVideo) : isVideoProofUrl(mediaUrl);
+    const imgEl = $('lightbox-img');
+    const vidEl = $('lightbox-video');
+    if (isVideo) {
+      imgEl.classList.add('hidden');
+      imgEl.removeAttribute('src');
+      vidEl.classList.remove('hidden');
+      vidEl.src = mediaUrl;
+      vidEl.play().catch(() => {});
+    } else {
+      resetVideoElement(vidEl);
+      vidEl.classList.add('hidden');
+      imgEl.classList.remove('hidden');
+      imgEl.src = mediaUrl;
+    }
+    $('lightbox-title').textContent = title || (isVideo ? 'Proof Clip' : 'Proof Screenshot');
     $('lightbox-meta').textContent = meta || '';
     openModal('modal-lightbox');
   }
@@ -1492,7 +1672,7 @@
   const fileInput = $('proof-file-input');
 
   dropzone.addEventListener('click', (e) => {
-    if (e.target.closest('button')) return;
+    if (e.target.closest('button, video')) return;
     fileInput.click();
   });
 
@@ -1504,7 +1684,12 @@
   $('btn-proof-clear').addEventListener('click', (e) => {
     e.stopPropagation();
     if (!state.checkoffCtx) return;
-    state.checkoffCtx.pendingDataUrl = null;
+    if (state.checkoffCtx.pendingPreviewUrl) {
+      URL.revokeObjectURL(state.checkoffCtx.pendingPreviewUrl);
+    }
+    state.checkoffCtx.pendingBlob = null;
+    state.checkoffCtx.pendingPreviewUrl = null;
+    state.checkoffCtx.pendingIsVideo = false;
     state.checkoffCtx.proofChanged = true;
     fileInput.value = '';
     renderCheckoffPreview();
@@ -1514,8 +1699,10 @@
     e.stopPropagation();
     const ctx = state.checkoffCtx;
     if (!ctx) return;
-    const src = ctx.pendingDataUrl !== undefined ? ctx.pendingDataUrl : ctx.existingProofUrl;
-    if (src) openLightbox(src, ctx.cell.title, ctx.cell.checkedByName || state.me?.name || '');
+    const hasPending = ctx.pendingPreviewUrl !== undefined;
+    const src = hasPending ? ctx.pendingPreviewUrl : ctx.existingProofUrl;
+    const isVid = hasPending ? ctx.pendingIsVideo : isVideoProofUrl(src);
+    if (src) openLightbox(src, ctx.cell.title, ctx.cell.checkedByName || state.me?.name || '', isVid);
   });
 
   fileInput.addEventListener('change', () => {
@@ -1541,7 +1728,7 @@
     if ($('modal-checkoff').classList.contains('hidden')) return;
     const items = e.clipboardData?.items || [];
     for (const item of items) {
-      if (item.type && item.type.startsWith('image/')) {
+      if (item.type && (item.type.startsWith('image/') || item.type.startsWith('video/'))) {
         const file = item.getAsFile();
         if (file) {
           e.preventDefault();
@@ -1566,8 +1753,15 @@
     const ctx = state.checkoffCtx;
     if (!ctx) return;
     const btn = $('btn-checkoff-submit');
+    const prevLabel = btn.textContent;
     btn.disabled = true;
     try {
+      let uploadedProofUrl = null;
+      if (ctx.pendingBlob) {
+        btn.textContent = ctx.pendingIsVideo ? 'Uploading video… 🎬' : 'Uploading… 📷';
+        uploadedProofUrl = await uploadProofBlob(ctx.pendingBlob);
+      }
+
       if (ctx.cell.checked) {
         if (ctx.proofChanged) {
           await api('/api/board/proof', {
@@ -1575,10 +1769,10 @@
             body: JSON.stringify({
               cellIndex: ctx.cell.index,
               teamId: ctx.targetTeamId,
-              proofDataUrl: ctx.pendingDataUrl || null
+              proofUrl: uploadedProofUrl
             })
           });
-          toast(ctx.pendingDataUrl ? 'Selfie saved! 📷' : 'Screenshot removed.');
+          toast(uploadedProofUrl ? (ctx.pendingIsVideo ? 'Clip saved! 🎬' : 'Proof saved! 📷') : 'Proof removed.');
         }
       } else {
         await api('/api/board/toggle', {
@@ -1586,7 +1780,7 @@
           body: JSON.stringify({
             cellIndex: ctx.cell.index,
             teamId: ctx.targetTeamId,
-            proofDataUrl: ctx.pendingDataUrl || null
+            proofUrl: uploadedProofUrl
           })
         });
         playBloing(Number(ctx.cell.tier) >= 4);
@@ -1594,6 +1788,7 @@
       closeModal('modal-checkoff');
       state.checkoffCtx = null;
     } catch (err) {
+      btn.textContent = prevLabel;
       toast(err.message, 'error');
     } finally {
       btn.disabled = false;

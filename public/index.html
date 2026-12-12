@@ -312,14 +312,15 @@
 
         <!-- Dropzone / Paste / Upload -->
         <div id="proof-dropzone" class="proof-dropzone" tabindex="0">
-          <input id="proof-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/*" class="hidden" />
+          <input id="proof-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif,image/*,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.gif,.webp,.avif" class="hidden" />
           <div id="proof-dropzone-empty" class="proof-dropzone-empty">
             <div class="proof-drop-icon">📷</div>
             <div class="proof-drop-title">Paste screenshot (<code>Ctrl+V</code>), drag &amp; drop, or click to upload</div>
-            <div class="muted tiny">Optional selfie/proof · Auto-compressed for fast sharing</div>
+            <div class="muted tiny">Optional photo, GIF, WebP, or video clip (MP4/WebM/MOV · up to 50 MB)</div>
           </div>
           <div id="proof-preview-wrap" class="proof-preview-wrap hidden">
-            <img id="proof-preview-img" class="proof-preview-img" alt="Proof preview" />
+            <img id="proof-preview-img" class="proof-preview-img hidden" alt="Proof preview" />
+            <video id="proof-preview-video" class="proof-preview-img hidden" controls loop playsinline muted></video>
             <div class="proof-preview-actions">
               <button id="btn-proof-zoom" class="btn btn-secondary btn-sm" type="button">View Full Size</button>
               <button id="btn-proof-replace" class="btn btn-secondary btn-sm" type="button">Replace</button>
@@ -359,7 +360,8 @@
         <button class="icon-btn" type="button" data-close-modal="modal-lightbox" aria-label="Close">✕</button>
       </div>
       <div class="lightbox-img-wrap">
-        <img id="lightbox-img" class="lightbox-img" alt="Challenge proof screenshot" />
+        <img id="lightbox-img" class="lightbox-img hidden" alt="Challenge proof media" />
+        <video id="lightbox-video" class="lightbox-img hidden" controls autoplay loop playsinline></video>
       </div>
     </div>
   </div>

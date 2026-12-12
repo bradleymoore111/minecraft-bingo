@@ -87,13 +87,80 @@ try {
   const proofRes = await fetch(`${BASE}${firstCheck.json.cell.proofUrl}`);
   assert(proofRes.status === 200 && proofRes.headers.get('content-type') === 'image/png', 'Uploaded proof image served cleanly');
 
-  // Replace proof via /api/board/proof
+  // Replace proof via /api/board/proof (legacy base64 still works)
   const replaceProof = await req('/api/board/proof', {
     method: 'POST',
     body: { cellIndex: 0, proofDataUrl: tinyPngDataUrl },
     cookie: c1
   });
   assert(replaceProof.status === 200 && replaceProof.json.cell.proofUrl !== firstCheck.json.cell.proofUrl, 'Proof replaced cleanly');
+
+  // Helper for raw binary uploads via /api/proofs/upload
+  async function uploadRaw(buf, cookie) {
+    const res = await fetch(`${BASE}/api/proofs/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        ...(cookie ? { Cookie: cookie } : {})
+      },
+      body: buf
+    });
+    const json = await res.json().catch(() => ({}));
+    return { status: res.status, json };
+  }
+
+  // Upload real GIF via raw binary endpoint
+  const tinyGif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const gifUp = await uploadRaw(tinyGif, c1);
+  assert(gifUp.status === 200 && gifUp.json.proofUrl.endsWith('.gif') && gifUp.json.mime === 'image/gif', 'Raw GIF upload succeeded');
+  const attachGif = await req('/api/board/proof', {
+    method: 'POST',
+    body: { cellIndex: 0, proofUrl: gifUp.json.proofUrl },
+    cookie: c1
+  });
+  assert(attachGif.status === 200 && attachGif.json.cell.proofUrl === gifUp.json.proofUrl, 'Attached GIF proof to cell');
+  const gifRes = await fetch(`${BASE}${gifUp.json.proofUrl}`);
+  assert(gifRes.status === 200 && gifRes.headers.get('content-type') === 'image/gif', 'GIF served with image/gif');
+
+  // Upload MP4 via raw binary endpoint and verify Range (206 Partial Content) support
+  const minimalMp4 = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x18]), // box size 24
+    Buffer.from('ftypisom', 'ascii'),
+    Buffer.from([0x00, 0x00, 0x02, 0x00]),
+    Buffer.from('isommp41', 'ascii'),
+    Buffer.from([0x00, 0x00, 0x00, 0x08]),
+    Buffer.from('free', 'ascii')
+  ]);
+  const mp4Up = await uploadRaw(minimalMp4, c1);
+  assert(mp4Up.status === 200 && mp4Up.json.proofUrl.endsWith('.mp4') && mp4Up.json.kind === 'video', 'Raw MP4 upload succeeded');
+  const attachMp4 = await req('/api/board/proof', {
+    method: 'POST',
+    body: { cellIndex: 0, proofUrl: mp4Up.json.proofUrl },
+    cookie: c1
+  });
+  assert(attachMp4.status === 200 && attachMp4.json.cell.proofUrl === mp4Up.json.proofUrl, 'Attached MP4 proof to cell');
+  const mp4RangeRes = await fetch(`${BASE}${mp4Up.json.proofUrl}`, { headers: { Range: 'bytes=0-15' } });
+  assert(mp4RangeRes.status === 206 && mp4RangeRes.headers.get('content-type') === 'video/mp4', 'MP4 supports HTTP 206 Range requests');
+
+  // Upload WebM via raw binary endpoint
+  const minimalWebm = Buffer.concat([
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84]),
+    Buffer.from('webm', 'ascii'),
+    Buffer.from([0x42, 0x87, 0x81, 0x02])
+  ]);
+  const webmUp = await uploadRaw(minimalWebm, c1);
+  assert(webmUp.status === 200 && webmUp.json.proofUrl.endsWith('.webm') && webmUp.json.kind === 'video', 'Raw WebM upload succeeded');
+  // Replace cell 0 with WebM (cleans up MP4)
+  const attachWebm = await req('/api/board/proof', {
+    method: 'POST',
+    body: { cellIndex: 0, proofUrl: webmUp.json.proofUrl },
+    cookie: c1
+  });
+  assert(attachWebm.status === 200 && attachWebm.json.cell.proofUrl === webmUp.json.proofUrl, 'Attached WebM proof to cell');
+
+  // Reject unsupported payload
+  const badUp = await uploadRaw(Buffer.from('<html>not media</html>', 'utf8'), c1);
+  assert(badUp.status === 400, 'Rejected unsupported file format');
 
   for (let i = 1; i < 4; i++) {
     const t = await req('/api/board/toggle', { method: 'POST', body: { cellIndex: i }, cookie: c1 });

@@ -1564,6 +1564,7 @@ input[type="text"]:focus {
   max-height: 155px;
   object-fit: cover;
   border-radius: 8px;
+  background: #070a0f;
   border: 1px solid var(--border-strong);
   display: block;
 }
